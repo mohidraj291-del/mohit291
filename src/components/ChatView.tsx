@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { JarvisOrb } from './JarvisOrb';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { getStoredBackendApiUrl, setStoredBackendApiUrl } from '../lib/api';
 import type { ChatMessage, UserPreferences, AppView } from '../types';
 
 interface ChatViewProps {
@@ -247,6 +248,7 @@ export function ChatView({
   const [listening, setListening] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [backendResetDone, setBackendResetDone] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -264,6 +266,7 @@ export function ChatView({
     if (e) e.preventDefault();
     const trimmed = input.trim();
     if ((!trimmed && !attachment) || loading) return;
+    setBackendResetDone(false);
     onSendMessage(trimmed || `Analyze the attached file: ${attachment?.name}`, attachment || undefined);
     setInput('');
     setAttachment(null);
@@ -486,9 +489,37 @@ export function ChatView({
               </div>
             )}
 
-            {(error || localError) && (
+            {backendResetDone && (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
+                Reset to default backend. Send your message again.
+              </div>
+            )}
+
+            {(error || localError) && !backendResetDone && (
               <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-700 dark:text-red-300">
-                {error || localError}
+                <p>{error || localError}</p>
+                {(error || localError || '').includes('CORS') && getStoredBackendApiUrl() && (
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStoredBackendApiUrl('');
+                        setLocalError(null);
+                        setBackendResetDone(true);
+                      }}
+                      className="rounded-lg border border-red-500/40 bg-white/80 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-white dark:bg-slate-900 dark:text-red-200"
+                    >
+                      Reset to Default Backend
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('admin')}
+                      className="rounded-lg border border-slate-300 bg-white/80 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                    >
+                      Open Admin Panel
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -498,7 +529,7 @@ export function ChatView({
       </div>
 
       {/* Show errors/notices right above the composer when welcome screen is visible */}
-      {messages.length === 0 && (error || localError || notice) && (
+      {messages.length === 0 && (error || localError || notice || backendResetDone) && (
         <div className="px-4 pb-2 md:px-6">
           <div className="mx-auto max-w-3xl space-y-2">
             {notice && (
@@ -506,9 +537,36 @@ export function ChatView({
                 {notice}
               </div>
             )}
-            {(error || localError) && (
+            {backendResetDone && (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
+                Reset to default backend. Send your message again.
+              </div>
+            )}
+            {(error || localError) && !backendResetDone && (
               <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-700 dark:text-red-300">
-                {error || localError}
+                <p>{error || localError}</p>
+                {(error || localError || '').includes('CORS') && getStoredBackendApiUrl() && (
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStoredBackendApiUrl('');
+                        setLocalError(null);
+                        setBackendResetDone(true);
+                      }}
+                      className="rounded-lg border border-red-500/40 bg-white/80 px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-white dark:bg-slate-900 dark:text-red-200"
+                    >
+                      Reset to Default Backend
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('admin')}
+                      className="rounded-lg border border-slate-300 bg-white/80 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                    >
+                      Open Admin Panel
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

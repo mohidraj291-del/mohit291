@@ -56,6 +56,49 @@ function isQuotaOrRateError(err: unknown): boolean {
   return s.includes('429') || s.includes('quota') || s.includes('rate limit') || s.includes('resource_exhausted');
 }
 
+function isTransientOverloadError(err: unknown): boolean {
+  const errObj = (err && typeof err === 'object' ? err : {}) as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    error?: { code?: unknown; status?: unknown; message?: unknown };
+  };
+  const status =
+    typeof errObj.status === 'number'
+      ? errObj.status
+      : typeof errObj.statusCode === 'number'
+      ? errObj.statusCode
+      : typeof errObj.error?.code === 'number'
+      ? errObj.error.code
+      : undefined;
+  const s = [
+    err instanceof Error ? err.message : String(err),
+    String(errObj.code || ''),
+    String(errObj.error?.status || ''),
+    String(errObj.error?.message || ''),
+  ]
+    .join(' ')
+    .toLowerCase();
+  if (status === 400 || status === 401 || status === 403 || status === 404 || status === 429) {
+    return false;
+  }
+  return (
+    status === 503 ||
+    status === 500 ||
+    s.includes('high demand') ||
+    s.includes('overloaded') ||
+    s.includes('temporarily unavailable') ||
+    s.includes('spikes in demand') ||
+    s.includes('unavailable')
+  );
+}
+
+function getFallbackChatModel(model: string): string | null {
+  if (model === 'gemini-3.5-flash-lite') return 'gemini-helium';
+  if (model === 'gemini-helium') return 'gemini-3.5-flash-lite';
+  return null;
+}
+
 function getFastGenerationConfig(model: string): { thinking_level: 'minimal' | 'low' } | undefined {
   if (model === 'gemini-3.5-flash-lite') return { thinking_level: 'minimal' };
   if (model === 'gemini-helium') return { thinking_level: 'low' };
@@ -146,6 +189,7 @@ interface ServerState {
     newUserRegistration: boolean;
     appVersion: string;
     maxRequestsPerDay: number;
+    backendApiUrl: string;
   };
   users: Record<string, ServerUser>;
   dailyStats: Record<string, DailyStat>;
@@ -274,6 +318,7 @@ function defaultState(): ServerState {
       newUserRegistration: true,
       appVersion: '2.0.0',
       maxRequestsPerDay: 200,
+      backendApiUrl: '',
     },
     users: {},
     dailyStats: {},
@@ -318,6 +363,10 @@ function loadState(): ServerState {
           ...(parsed.settings || {}),
           applicationEnabled: parsed.settings?.applicationEnabled ?? true,
           newUserRegistration: parsed.settings?.newUserRegistration ?? true,
+          backendApiUrl:
+            typeof parsed.settings?.backendApiUrl === 'string'
+              ? parsed.settings.backendApiUrl.trim().replace(/\/+$/, '')
+              : '',
           defaultModel:
             parsed.settings?.defaultModel === 'gemini-helium'
               ? 'gemini-3.5-flash-lite'
@@ -790,6 +839,19 @@ function formatGeminiError(err: unknown, model?: string): { status: number; mess
     };
   }
   if (
+    explicitStatus === 503 ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('unavailable')
+  ) {
+    return {
+      status: 503,
+      message: `AI model is temporarily overloaded (503)${modelNote}: ${raw.slice(0, 220)}`,
+      code: 'MODEL_OVERLOADED',
+    };
+  }
+  if (
     lower.includes('fetch failed') ||
     lower.includes('econnrefused') ||
     lower.includes('enotfound') ||
@@ -859,25 +921,28 @@ const DEFAULT_ALLOWED_ORIGINS = new Set<string>([
   'ionic://localhost',
 ]);
 
+function normalizeOriginEntry(raw: string): string | null {
+  const cleaned = raw.trim().replace(/^['"]|['"]$/g, '').trim();
+  if (!cleaned || cleaned === '*') return null;
+  try {
+    return new URL(cleaned).origin;
+  } catch {
+    return null;
+  }
+}
+
 function getAllowedCorsOrigins(): Set<string> {
   const allowed = new Set(DEFAULT_ALLOWED_ORIGINS);
-  const envAppUrl = (process.env.APP_URL || '').trim();
+  const envAppUrl = normalizeOriginEntry(process.env.APP_URL || '');
   if (envAppUrl) {
-    try {
-      allowed.add(new URL(envAppUrl).origin);
-    } catch {
-      // Ignore invalid APP_URL
-    }
+    allowed.add(envAppUrl);
   }
   const extra = (process.env.CORS_ORIGINS || '').trim();
   if (extra) {
-    for (const raw of extra.split(',')) {
-      const trimmed = raw.trim();
-      if (!trimmed || trimmed === '*') continue;
-      try {
-        allowed.add(new URL(trimmed).origin);
-      } catch {
-        // Ignore invalid origin entry
+    for (const raw of extra.split(/[\s,]+/)) {
+      const origin = normalizeOriginEntry(raw);
+      if (origin) {
+        allowed.add(origin);
       }
     }
   }
@@ -904,6 +969,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, X-Requested-With');
       res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+      res.setHeader('Access-Control-Max-Age', '86400');
     } else if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) {
       res.status(403).json({
         error: `Origin "${origin}" is not allowed by CORS_ORIGINS on the server.`,
@@ -937,6 +1003,7 @@ function sendHealthResponse(_req: Request, res: Response) {
     maintenanceMode: state.settings.maintenanceMode,
     newUserRegistration: state.settings.newUserRegistration,
     defaultModel: state.settings.defaultModel,
+    backendApiUrl: state.settings.backendApiUrl || '',
     enabledFeatures: state.settings.enabledFeatures,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     corsOriginsConfigured: getAllowedCorsOrigins().size,
@@ -1130,55 +1197,79 @@ app.post('/api/chat', async (req: Request, res: Response) => {
         ? String(contentBlocks[0].text)
         : contentBlocks;
 
-    const genCfg = getFastGenerationConfig(model);
+    let activeModel = model;
     let interaction;
     let searchUnavailableNotice = false;
-    try {
-      interaction = await withTimeout(
-        ai.interactions.create({
-          model,
-          input: finalInput as Parameters<typeof ai.interactions.create>[0]['input'],
-          system_instruction: systemInstruction,
-          store: false,
-          stream: false,
-          ...(genCfg ? { generation_config: genCfg } : {}),
-          ...(useSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
-        }, useSearch ? { maxRetries: 0 } : { maxRetries: 1 }),
-        24_000,
-        'Chat response'
-      );
-    } catch (searchErr) {
-      if (useSearch && (isQuotaOrRateError(searchErr) || String(searchErr).includes('timed out'))) {
-        searchUnavailableNotice = true;
-        interaction = await withTimeout(
-          ai.interactions.create({
-            model,
+    const callChat = async (targetModel: string, withSearch: boolean) => {
+      const cfg = getFastGenerationConfig(targetModel);
+      return withTimeout(
+        ai.interactions.create(
+          {
+            model: targetModel,
             input: finalInput as Parameters<typeof ai.interactions.create>[0]['input'],
             system_instruction: systemInstruction,
             store: false,
             stream: false,
-            ...(genCfg ? { generation_config: genCfg } : {}),
-          }, { maxRetries: 1 }),
-          24_000,
-          'Chat response'
-        );
+            ...(cfg ? { generation_config: cfg } : {}),
+            ...(withSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
+          },
+          withSearch ? { maxRetries: 0 } : { maxRetries: 1 }
+        ),
+        24_000,
+        'Chat response'
+      );
+    };
+
+    try {
+      interaction = await callChat(activeModel, Boolean(useSearch));
+    } catch (firstErr) {
+      if (
+        useSearch &&
+        (isQuotaOrRateError(firstErr) ||
+          isTransientOverloadError(firstErr) ||
+          String(firstErr).includes('timed out'))
+      ) {
+        searchUnavailableNotice = true;
+        try {
+          interaction = await callChat(activeModel, false);
+        } catch (retryErr) {
+          const fallbackModel = getFallbackChatModel(activeModel);
+          if (fallbackModel && isTransientOverloadError(retryErr)) {
+            console.warn(`[POST /api/chat] ${activeModel} overloaded; falling back to ${fallbackModel}`);
+            await new Promise((r) => setTimeout(r, 450));
+            activeModel = fallbackModel;
+            interaction = await callChat(activeModel, false);
+          } else {
+            throw retryErr;
+          }
+        }
+      } else if (isTransientOverloadError(firstErr)) {
+        const fallbackModel = getFallbackChatModel(activeModel);
+        if (fallbackModel) {
+          console.warn(`[POST /api/chat] ${activeModel} overloaded; falling back to ${fallbackModel}`);
+          await new Promise((r) => setTimeout(r, 450));
+          activeModel = fallbackModel;
+          interaction = await callChat(activeModel, Boolean(useSearch));
+        } else {
+          throw firstErr;
+        }
       } else {
-        throw searchErr;
+        throw firstErr;
       }
     }
 
     const text = extractInteractionText(interaction).trim();
     if (!text) {
       const diag = summarizeEmptyInteraction(interaction);
-      const emptyMsg = `Model "${model}" returned an empty response (${diag}).`;
-      console.error('[POST /api/chat] EMPTY_MODEL_RESPONSE', { model, diag });
+      const emptyMsg = `Model "${activeModel}" returned an empty response (${diag}).`;
+      console.error('[POST /api/chat] EMPTY_MODEL_RESPONSE', { model: activeModel, diag });
       trackUsage(featureKey, userId, 0, true);
       addSystemLog('error', 'api/chat', emptyMsg);
       res.status(502).json({
         error: emptyMsg,
         code: 'EMPTY_MODEL_RESPONSE',
         status: 502,
-        model,
+        model: activeModel,
       });
       return;
     }
@@ -1191,7 +1282,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     res.json({
       text,
       sources,
-      model,
+      model: activeModel,
       searchUnavailableNotice,
     });
   } catch (err) {
@@ -1252,7 +1343,6 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
   });
 
   const model = modelCheck.model;
-  const genCfg = getFastGenerationConfig(model);
   const extraDirective = isVoice
     ? 'Voice Mode: Respond naturally like a live voice assistant (warm, clear, concise 2-4 sentences for normal chat, no markdown tables). Automatically detect and mirror the user\'s exact language (Bengali in Bengali script, Banglish in natural Banglish, Hindi in Hindi script, English in English), and switch immediately if asked (e.g., "বাংলায় কথা বলো"). When asked to write code or a program, ALWAYS include the complete runnable fenced code block (e.g. ```java ... ```) followed by a short, natural spoken explanation.'
     : undefined;
@@ -1306,18 +1396,20 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
       ? String(contentBlocks[0].text)
       : contentBlocks;
 
-  writeSse(res, { type: 'meta', model });
+  let activeModel = model;
+  writeSse(res, { type: 'meta', model: activeModel });
 
-  const streamInteraction = async (withSearch: boolean) => {
+  const streamInteraction = async (targetModel: string, withSearch: boolean) => {
+    const cfg = getFastGenerationConfig(targetModel);
     const stream = await withTimeout(
       ai.interactions.create(
         {
-          model,
+          model: targetModel,
           input: finalInput as Parameters<typeof ai.interactions.create>[0]['input'],
           system_instruction: systemInstruction,
           store: false,
           stream: true,
-          ...(genCfg ? { generation_config: genCfg } : {}),
+          ...(cfg ? { generation_config: cfg } : {}),
           ...(withSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
         },
         withSearch ? { maxRetries: 0 } : { maxRetries: 1 }
@@ -1366,18 +1458,44 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     let searchUnavailableNotice = false;
     let result: { fullText: string; completedInteraction: unknown };
     try {
-      result = await streamInteraction(Boolean(useSearch));
-    } catch (searchErr) {
+      result = await streamInteraction(activeModel, Boolean(useSearch));
+    } catch (firstErr) {
       if (
         useSearch &&
         !clientClosed &&
-        (isQuotaOrRateError(searchErr) || String(searchErr).includes('timed out'))
+        (isQuotaOrRateError(firstErr) ||
+          isTransientOverloadError(firstErr) ||
+          String(firstErr).includes('timed out'))
       ) {
         searchUnavailableNotice = true;
         writeSse(res, { type: 'notice', searchUnavailableNotice: true });
-        result = await streamInteraction(false);
+        try {
+          result = await streamInteraction(activeModel, false);
+        } catch (retryErr) {
+          const fallbackModel = getFallbackChatModel(activeModel);
+          if (fallbackModel && !clientClosed && isTransientOverloadError(retryErr)) {
+            console.warn(`[POST /api/chat/stream] ${activeModel} overloaded; falling back to ${fallbackModel}`);
+            await new Promise((r) => setTimeout(r, 450));
+            activeModel = fallbackModel;
+            writeSse(res, { type: 'meta', model: activeModel });
+            result = await streamInteraction(activeModel, false);
+          } else {
+            throw retryErr;
+          }
+        }
+      } else if (!clientClosed && isTransientOverloadError(firstErr)) {
+        const fallbackModel = getFallbackChatModel(activeModel);
+        if (fallbackModel) {
+          console.warn(`[POST /api/chat/stream] ${activeModel} overloaded; falling back to ${fallbackModel}`);
+          await new Promise((r) => setTimeout(r, 450));
+          activeModel = fallbackModel;
+          writeSse(res, { type: 'meta', model: activeModel });
+          result = await streamInteraction(activeModel, Boolean(useSearch));
+        } else {
+          throw firstErr;
+        }
       } else {
-        throw searchErr;
+        throw firstErr;
       }
     }
 
@@ -1388,15 +1506,15 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
 
     if (!result.fullText.trim()) {
       const diag = summarizeEmptyInteraction(result.completedInteraction);
-      const emptyMsg = `Model "${model}" returned an empty stream response (${diag}).`;
-      console.error('[POST /api/chat/stream] EMPTY_MODEL_RESPONSE', { model, diag });
+      const emptyMsg = `Model "${activeModel}" returned an empty stream response (${diag}).`;
+      console.error('[POST /api/chat/stream] EMPTY_MODEL_RESPONSE', { model: activeModel, diag });
       trackUsage(featureKey, userId, 0, true);
       addSystemLog('error', 'api/chat/stream', emptyMsg);
       writeSse(res, {
         type: 'error',
         status: 502,
         code: 'EMPTY_MODEL_RESPONSE',
-        model,
+        model: activeModel,
         error: emptyMsg,
       });
       res.end();
@@ -1412,7 +1530,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
 
     writeSse(res, {
       type: 'done',
-      model,
+      model: activeModel,
       sources,
       searchUnavailableNotice,
     });
@@ -1422,11 +1540,11 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
       res.end();
       return;
     }
-    const formatted = formatGeminiError(err, model);
+    const formatted = formatGeminiError(err, activeModel);
     console.error('[POST /api/chat/stream] Request failed:', {
       status: formatted.status,
       code: formatted.code,
-      model,
+      model: activeModel,
       message: formatted.message,
     });
     trackUsage(featureKey, userId, 0, true);
@@ -1435,7 +1553,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
       type: 'error',
       status: formatted.status,
       code: formatted.code,
-      model,
+      model: activeModel,
       error: formatted.message,
     });
     res.end();
@@ -4382,6 +4500,23 @@ const settingsPatchSchema = z.object({
   newUserRegistration: z.boolean().optional(),
   appVersion: z.string().min(1).max(40).optional(),
   maxRequestsPerDay: z.number().int().min(10).max(10000).optional(),
+  backendApiUrl: z
+    .string()
+    .max(300)
+    .refine(
+      (val) => {
+        const trimmed = val.trim();
+        if (!trimmed) return true;
+        try {
+          const parsed = new URL(trimmed);
+          return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+        } catch {
+          return false;
+        }
+      },
+      { message: 'Backend API URL must be empty or a valid http:// or https:// URL.' }
+    )
+    .optional(),
   enabledFeatures: z
     .object({
       chat: z.boolean().optional(),
@@ -4441,6 +4576,13 @@ app.patch('/api/admin/settings', requireAdmin, (req: Request, res: Response) => 
   if (d.maxRequestsPerDay !== undefined && d.maxRequestsPerDay !== state.settings.maxRequestsPerDay) {
     changes.push(`Daily Quota: ${d.maxRequestsPerDay}`);
     state.settings.maxRequestsPerDay = d.maxRequestsPerDay;
+  }
+  if (d.backendApiUrl !== undefined) {
+    const cleanedUrl = d.backendApiUrl.trim().replace(/\/+$/, '');
+    if (cleanedUrl !== (state.settings.backendApiUrl || '')) {
+      changes.push(`Backend API URL: ${cleanedUrl || '(same-origin / default)'}`);
+      state.settings.backendApiUrl = cleanedUrl;
+    }
   }
   if (d.enabledFeatures) {
     for (const [key, val] of Object.entries(d.enabledFeatures)) {

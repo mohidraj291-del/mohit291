@@ -15,6 +15,11 @@ import {
   Check,
   ArrowLeft,
   Power,
+  Globe,
+  RotateCcw,
+  ChevronDown,
+  ChevronUp,
+  Copy,
 } from 'lucide-react';
 import {
   adminStatusApi,
@@ -27,6 +32,13 @@ import {
   adminPatchSettingsApi,
   adminLogsApi,
   adminChangePasswordApi,
+  getStoredBackendApiUrl,
+  setStoredBackendApiUrl,
+  getBackendApiUrlSource,
+  getEnvBackendApiUrl,
+  getAppOrigin,
+  testBackendHealthApi,
+  formatApiError,
 } from '../lib/api';
 import type {
   AdminDashboardData,
@@ -87,10 +99,29 @@ export function AdminView({
   // Settings drafts
   const [settingsDraft, setSettingsDraft] = useState<AdminDashboardData['settings'] | null>(null);
 
+  // Backend API URL config (saved in localStorage immediately + synced to backend settings when signed in)
+  const [backendUrlDraft, setBackendUrlDraft] = useState<string>(() => getStoredBackendApiUrl() || getEnvBackendApiUrl());
+  const [backendUrlSource, setBackendUrlSource] = useState<'admin' | 'env' | 'same-origin'>(() =>
+    getBackendApiUrlSource()
+  );
+  const [backendUrlMsg, setBackendUrlMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testingBackend, setTestingBackend] = useState(false);
+  const [showLoginBackendConfig, setShowLoginBackendConfig] = useState(false);
+  const [copiedOrigin, setCopiedOrigin] = useState(false);
+
   // Change password form
   const [curPass, setCurPass] = useState('');
   const [newPass, setNewPass] = useState('');
   const [passMsg, setPassMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const handleCopyOrigin = () => {
+    const origin = getAppOrigin();
+    if (!origin || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    navigator.clipboard.writeText(origin).then(() => {
+      setCopiedOrigin(true);
+      setTimeout(() => setCopiedOrigin(false), 1800);
+    }).catch(() => {});
+  };
 
   const checkStatus = useCallback(async (tok: string | null) => {
     try {
@@ -103,8 +134,8 @@ export function AdminView({
       } else if (s.expiresAt) {
         setExpiresAt(s.expiresAt);
       }
-    } catch {
-      // ignore transient error
+    } catch (err) {
+      setAuthError(formatApiError(err, 'Could not reach the built-in admin authentication service.'));
     } finally {
       setCheckingStatus(false);
     }
@@ -126,6 +157,8 @@ export function AdminView({
         ]);
         setDashboard(dash);
         setSettingsDraft(dash.settings);
+        setBackendUrlDraft(getStoredBackendApiUrl() || dash.settings.backendApiUrl || getEnvBackendApiUrl());
+        setBackendUrlSource(getBackendApiUrlSource());
         setUsers(uRes.users);
         setSystemLogs(lRes.systemLogs);
         setAuditLogs(lRes.adminAuditLogs);
@@ -210,6 +243,97 @@ export function AdminView({
     }
   };
 
+  const handleSaveBackendUrl = async () => {
+    setBackendUrlMsg(null);
+    const saved = setStoredBackendApiUrl(backendUrlDraft);
+    if (saved.error) {
+      setBackendUrlMsg({ ok: false, text: saved.error });
+      return;
+    }
+    setBackendUrlDraft(saved.url);
+    setBackendUrlSource(getBackendApiUrlSource());
+    onSettingsChanged();
+
+    if (token) {
+      try {
+        const res = await adminPatchSettingsApi(token, { backendApiUrl: saved.url });
+        setSettingsDraft(res.settings);
+        setBackendUrlMsg({
+          ok: true,
+          text: saved.url
+            ? `Backend API URL saved and synced: ${saved.url}`
+            : 'Custom Backend API URL cleared. Using build default / same origin.',
+        });
+      } catch (err) {
+        setBackendUrlMsg({
+          ok: true,
+          text: saved.url
+            ? `Saved locally (${saved.url}), but syncing to server failed: ${formatApiError(err)}`
+            : 'Cleared locally. Server sync failed.',
+        });
+      }
+    } else {
+      setBackendUrlMsg({
+        ok: true,
+        text: saved.url
+          ? `Backend API URL saved on this device: ${saved.url}. Sign in above to sync and manage it.`
+          : 'Cleared custom Backend API URL. Using build default / same origin.',
+      });
+    }
+  };
+
+  const handleResetBackendUrl = async () => {
+    setBackendUrlMsg(null);
+    setStoredBackendApiUrl('');
+    const fallback = getEnvBackendApiUrl();
+    setBackendUrlDraft(fallback);
+    setBackendUrlSource(getBackendApiUrlSource());
+    onSettingsChanged();
+    if (token) {
+      try {
+        const res = await adminPatchSettingsApi(token, { backendApiUrl: '' });
+        setSettingsDraft(res.settings);
+      } catch {
+        // local reset already succeeded
+      }
+    } else {
+      await checkStatus(null);
+    }
+    setBackendUrlMsg({
+      ok: true,
+      text: fallback
+        ? `Reset to build env default (${fallback}).`
+        : 'Reset to same-origin default.',
+    });
+  };
+
+  const handleTestBackendUrl = async () => {
+    setTestingBackend(true);
+    setBackendUrlMsg(null);
+    try {
+      const target = backendUrlDraft.trim();
+      const health = await testBackendHealthApi(target || undefined);
+      if (!health.geminiConfigured) {
+        setBackendUrlMsg({
+          ok: false,
+          text: `Connected (${health.status}), but GEMINI_API_KEY is NOT configured on that backend server. Set GEMINI_API_KEY in that server's environment variables before using AI chat/voice.`,
+        });
+      } else {
+        setBackendUrlMsg({
+          ok: true,
+          text: `Connected successfully (${health.status}) · Model: ${health.defaultModel} · Gemini key: Configured on server`,
+        });
+      }
+    } catch (err) {
+      setBackendUrlMsg({
+        ok: false,
+        text: formatApiError(err, 'Could not connect to Backend API URL.'),
+      });
+    } finally {
+      setTestingBackend(false);
+    }
+  };
+
   const handleUserAction = async (
     uid: string,
     patch: { status?: 'active' | 'suspended'; dailyQuota?: number; role?: 'user' | 'admin' }
@@ -254,8 +378,9 @@ export function AdminView({
   // First-Run Setup or Login Gate
   if (!token) {
     return (
-      <div className="flex h-full items-center justify-center overflow-y-auto px-4 py-10">
-        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-7 dark:border-slate-800 dark:bg-slate-900/80">
+      <div className="h-full overflow-y-auto overscroll-contain">
+        <div className="flex min-h-full items-center justify-center px-4 py-10 pb-24 lg:pb-10">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-7 dark:border-slate-800 dark:bg-slate-900/80">
           <button
             type="button"
             onClick={onBack}
@@ -353,10 +478,92 @@ export function AdminView({
                 {authBusy ? 'Verifying...' : 'Sign In'}
               </button>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Protected by backend password hashing, 5-attempt lockout, and expiring session tokens.
+                Admin authentication connects directly to the app&apos;s built-in backend (bypassing any custom external Backend API URL) and is protected by password hashing, 5-attempt lockout, and expiring session tokens.
               </p>
             </form>
           )}
+
+          {/* Collapsible pre-login Backend API URL editor for fresh APK / static hosts */}
+          <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setShowLoginBackendConfig((v) => !v)}
+              className="flex w-full items-center justify-between text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+            >
+              <span className="flex items-center gap-1.5">
+                <Globe className="h-3.5 w-3.5 text-sky-500" />
+                <span>Backend API URL</span>
+              </span>
+              {showLoginBackendConfig ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </button>
+            {showLoginBackendConfig && (
+              <div className="mt-3 space-y-2.5">
+                <input
+                  type="url"
+                  value={backendUrlDraft}
+                  onChange={(e) => setBackendUrlDraft(e.target.value)}
+                  placeholder="https://your-backend.example.com"
+                  spellCheck={false}
+                  className="w-full rounded-xl border border-slate-300 bg-transparent px-3 py-2 text-xs font-mono focus:border-sky-500 focus:outline-none dark:border-slate-700"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleSaveBackendUrl}
+                    className="rounded-lg bg-sky-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-sky-500 dark:bg-sky-500 dark:text-slate-950"
+                  >
+                    Save URL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleTestBackendUrl}
+                    disabled={testingBackend}
+                    className="rounded-lg border border-slate-300 px-3 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    {testingBackend ? 'Testing...' : 'Test'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetBackendUrl}
+                    className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-[11px] text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800"
+                  >
+                    Reset
+                  </button>
+                </div>
+                {getAppOrigin() && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-100 px-2.5 py-1.5 text-[10px] text-slate-600 dark:bg-slate-800/80 dark:text-slate-300">
+                    <span className="min-w-0 truncate font-mono">
+                      CORS origin: {getAppOrigin()}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCopyOrigin}
+                      className="inline-flex shrink-0 items-center gap-1 font-medium text-sky-600 hover:underline dark:text-sky-400"
+                    >
+                      {copiedOrigin ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      <span>{copiedOrigin ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
+                )}
+                {backendUrlMsg && (
+                  <p
+                    className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                      backendUrlMsg.ok
+                        ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-red-500/10 text-red-600 dark:text-red-300'
+                    }`}
+                  >
+                    {backendUrlMsg.text}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+          </div>
         </div>
       </div>
     );
@@ -365,7 +572,8 @@ export function AdminView({
   const maxDaily = Math.max(1, ...(dashboard?.dailySeries.map((d) => d.requests) || [1]));
 
   return (
-    <div className="mx-auto max-w-7xl overflow-y-auto px-4 py-6 md:px-6">
+    <div className="h-full overflow-y-auto overscroll-contain">
+      <div className="mx-auto max-w-7xl px-4 py-6 pb-24 md:px-6 lg:pb-12">
       {/* Header */}
       <div className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4 dark:border-slate-800">
         <div>
@@ -416,7 +624,7 @@ export function AdminView({
       )}
 
       {/* Tabs */}
-      <div className="mb-6 flex flex-wrap gap-1.5">
+      <div className="mb-6 flex flex-wrap gap-1.5 overflow-x-auto pb-1">
         {[
           { id: 'overview', label: 'Overview', icon: BarChart3 },
           { id: 'users', label: 'Users', icon: Users },
@@ -782,6 +990,112 @@ export function AdminView({
       {/* APP CONTROLS */}
       {tab === 'app' && settingsDraft && (
         <div className="space-y-6">
+          {/* BACKEND API URL CONFIGURATION */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900/60">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400">
+                  <Globe className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="font-display text-sm font-semibold uppercase tracking-wide text-slate-900 dark:text-white">
+                    Backend API URL
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    All AI chat, voice, code, search, image, document, and app-builder requests route exclusively through this backend server.
+                  </p>
+                </div>
+              </div>
+              <span className="rounded-md bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                Source:{' '}
+                {backendUrlSource === 'admin'
+                  ? 'Admin Saved'
+                  : backendUrlSource === 'env'
+                  ? 'Build Env (VITE_API_BASE_URL)'
+                  : 'Same Origin'}
+              </span>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Custom Backend Base URL (leave blank to use build default or same origin)
+                </label>
+                <input
+                  type="url"
+                  value={backendUrlDraft}
+                  onChange={(e) => setBackendUrlDraft(e.target.value)}
+                  placeholder="https://your-mohit-backend.run.app"
+                  spellCheck={false}
+                  autoComplete="off"
+                  className="w-full rounded-xl border border-slate-300 bg-transparent px-3.5 py-2.5 font-mono text-sm focus:border-sky-500 focus:outline-none dark:border-slate-700"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSaveBackendUrl}
+                  className="flex items-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 dark:bg-sky-500 dark:text-slate-950"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  <span>Save Backend URL</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTestBackendUrl}
+                  disabled={testingBackend}
+                  className="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${testingBackend ? 'animate-spin' : ''}`} />
+                  <span>{testingBackend ? 'Testing Connection...' : 'Test Connection'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetBackendUrl}
+                  className="flex items-center gap-1.5 rounded-xl border border-slate-300 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Reset</span>
+                </button>
+              </div>
+
+              {backendUrlMsg && (
+                <p
+                  className={`rounded-xl px-3.5 py-2.5 text-xs ${
+                    backendUrlMsg.ok
+                      ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300'
+                  }`}
+                >
+                  {backendUrlMsg.text}
+                </p>
+              )}
+
+              {getAppOrigin() && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-300">
+                  <span className="min-w-0 break-all">
+                    External backends (e.g. Render) must include this app origin in{' '}
+                    <code className="rounded bg-black/5 px-1 font-mono dark:bg-white/10">CORS_ORIGINS</code>:{' '}
+                    <code className="rounded bg-black/5 px-1 font-mono dark:bg-white/10">{getAppOrigin()}</code>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyOrigin}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  >
+                    {copiedOrigin ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                    <span>{copiedOrigin ? 'Copied' : 'Copy Origin'}</span>
+                  </button>
+                </div>
+              )}
+
+              <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                Your Gemini API key stays securely on this backend server (<code className="rounded bg-black/5 px-1 font-mono dark:bg-white/10">GEMINI_API_KEY</code>) and is never exposed in user settings or the browser bundle. Only <code className="rounded bg-black/5 px-1 font-mono dark:bg-white/10">http://</code> or <code className="rounded bg-black/5 px-1 font-mono dark:bg-white/10">https://</code> URLs are accepted.
+              </p>
+            </div>
+          </div>
+
           {/* APPLICATION ACCESS CONTROL */}
           <div className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900/60">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
@@ -1161,6 +1475,7 @@ export function AdminView({
           )}
         </div>
       )}
+      </div>
     </div>
   );
 }

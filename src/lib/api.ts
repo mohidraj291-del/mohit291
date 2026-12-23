@@ -20,18 +20,6 @@ import type {
   GitHubRunLogs,
   GitHubRelease,
 } from '../types';
-import {
-  hasStandaloneGeminiKey,
-  isKnownStaticHost,
-  getStandaloneModel,
-  standaloneStreamChat,
-  standaloneSendChat,
-  standaloneStreamCode,
-  standaloneSendSearch,
-  standaloneSendVision,
-  standaloneSendDocument,
-  standaloneSendTools,
-} from './standaloneGemini';
 
 export interface ApiError extends Error {
   status?: number;
@@ -41,41 +29,96 @@ export interface ApiError extends Error {
   apiBaseUrl?: string;
 }
 
-// Configurable backend base URL for standalone hosting or Capacitor/WebView APK builds.
+export const BACKEND_API_URL_STORAGE_KEY = 'mohit_backend_api_url';
+
+// Default build-time backend base URL (e.g. from GitHub Variables / .env) for standalone hosting or APK WebView builds.
 // Leave VITE_API_BASE_URL unset only when frontend and backend share the exact same origin.
 const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim();
 
-function parseApiBase(raw: string): { url: string; warning: string | null } {
-  if (!raw) return { url: '', warning: null };
+export function validateBackendApiUrl(raw: string): { url: string; error: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { url: '', error: null };
   try {
-    const parsed = new URL(raw);
+    const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return {
         url: '',
-        warning: `Invalid VITE_API_BASE_URL protocol "${parsed.protocol}" in "${raw}". Expected http:// or https://.`,
+        error: `Invalid Backend API URL protocol "${parsed.protocol}". Use http:// or https://.`,
       };
     }
-    return { url: parsed.toString().replace(/\/+$/, ''), warning: null };
+    return { url: parsed.toString().replace(/\/+$/, ''), error: null };
   } catch {
     return {
       url: '',
-      warning: `Invalid VITE_API_BASE_URL "${raw}". Expected a full URL like https://your-backend.example.com.`,
+      error: `Invalid Backend API URL "${trimmed}". Expected a full URL like https://your-backend.example.com.`,
     };
   }
 }
 
-const parsedApiBase = parseApiBase(RAW_API_BASE);
-export const API_BASE_URL = parsedApiBase.url;
-export const API_BASE_URL_WARNING = parsedApiBase.warning;
+const parsedEnvApiBase = validateBackendApiUrl(RAW_API_BASE);
+export const API_BASE_URL = parsedEnvApiBase.url;
+export const API_BASE_URL_WARNING = parsedEnvApiBase.error;
 
 if (API_BASE_URL_WARNING && typeof console !== 'undefined') {
   console.error('[MOHIT API Config]', API_BASE_URL_WARNING);
 }
 
+export function getEnvBackendApiUrl(): string {
+  return parsedEnvApiBase.url;
+}
+
+export function getStoredBackendApiUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = window.localStorage.getItem(BACKEND_API_URL_STORAGE_KEY) || '';
+    const parsed = validateBackendApiUrl(raw);
+    return parsed.error ? '' : parsed.url;
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredBackendApiUrl(raw: string): { url: string; error: string | null } {
+  const parsed = validateBackendApiUrl(raw);
+  if (parsed.error) return parsed;
+  if (typeof window !== 'undefined') {
+    try {
+      if (parsed.url) {
+        window.localStorage.setItem(BACKEND_API_URL_STORAGE_KEY, parsed.url);
+      } else {
+        window.localStorage.removeItem(BACKEND_API_URL_STORAGE_KEY);
+      }
+    } catch {
+      return { url: '', error: 'Could not save Backend API URL in browser storage.' };
+    }
+  }
+  return { url: parsed.url, error: null };
+}
+
+export function getEffectiveBackendApiUrl(): string {
+  return getStoredBackendApiUrl() || getEnvBackendApiUrl();
+}
+
+export function getBackendApiUrlSource(): 'admin' | 'env' | 'same-origin' {
+  if (getStoredBackendApiUrl()) return 'admin';
+  if (getEnvBackendApiUrl()) return 'env';
+  return 'same-origin';
+}
+
 export function resolveApiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-  return API_BASE_URL ? `${API_BASE_URL}${normalizedPath}` : normalizedPath;
+  const baseUrl = getEffectiveBackendApiUrl();
+  return baseUrl ? `${baseUrl}${normalizedPath}` : normalizedPath;
+}
+
+// Admin authentication and management bypass any custom external Backend API URL saved in localStorage,
+// so a misconfigured or CORS-blocked external URL can never lock the admin out of the control panel.
+export function resolveAdminApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const envBase = getEnvBackendApiUrl();
+  return envBase ? `${envBase}${normalizedPath}` : normalizedPath;
 }
 
 export function createApiError(
@@ -87,7 +130,8 @@ export function createApiError(
   if (details.code) err.code = details.code;
   if (details.model) err.model = details.model;
   if (details.endpoint) err.endpoint = details.endpoint;
-  err.apiBaseUrl = API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : '(same-origin)');
+  err.apiBaseUrl =
+    getEffectiveBackendApiUrl() || (typeof window !== 'undefined' ? window.location.origin : '(same-origin)');
   return err;
 }
 
@@ -109,26 +153,35 @@ export function formatApiError(err: unknown, fallback = 'Request failed.'): stri
   }
   const prefix = tags.length > 0 ? `[${tags.join(' | ')}] ` : '';
   const configNote =
-    API_BASE_URL_WARNING && !rawMsg.includes('VITE_API_BASE_URL')
+    API_BASE_URL_WARNING && !getStoredBackendApiUrl() && !rawMsg.includes('Backend API URL')
       ? ` (${API_BASE_URL_WARNING})`
       : '';
   return `${prefix}${rawMsg}${configNote}`;
 }
 
+export function getAppOrigin(): string {
+  return typeof window !== 'undefined' ? window.location.origin : '';
+}
+
 function formatNetworkError(url: string): string {
-  const target = API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : 'backend');
-  const warnNote = API_BASE_URL_WARNING ? ` ${API_BASE_URL_WARNING}` : '';
+  const baseUrl = getEffectiveBackendApiUrl();
+  const appOrigin = getAppOrigin();
+  const target = baseUrl || appOrigin || 'backend';
+  const warnNote = API_BASE_URL_WARNING && !getStoredBackendApiUrl() ? ` ${API_BASE_URL_WARNING}` : '';
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return 'You appear to be offline. Check your internet connection and try again.';
   }
   if (url.includes('/api/')) {
-    return `Network/CORS error (Failed to fetch) calling ${url} (API_BASE_URL: ${target}). Check that the backend is running, HTTPS matches, and CORS_ORIGINS includes this app origin.${warnNote}`;
+    const corsHint = appOrigin && baseUrl && !url.startsWith(appOrigin)
+      ? ` Add "${appOrigin}" to CORS_ORIGINS on ${baseUrl} (and confirm GEMINI_API_KEY is set there), or reset Backend API URL in Admin Control Panel -> App Controls.`
+      : ' Verify the Backend API URL in Admin Control Panel -> App Controls, confirm HTTPS matches, and ensure CORS_ORIGINS allows this app origin.';
+    return `Network/CORS error (Failed to fetch) calling ${url} (Backend API URL: ${target}).${corsHint}${warnNote}`;
   }
   return `Network/CORS error (Failed to fetch) calling ${url}. Check your internet connection, HTTPS certificate, or CORS settings.${warnNote}`;
 }
 
 function formatStatusError(status: number, serverMessage?: string, endpoint?: string): string {
-  const target = API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : 'backend');
+  const target = getEffectiveBackendApiUrl() || (typeof window !== 'undefined' ? window.location.origin : 'backend');
   const where = endpoint ? ` at ${endpoint}` : '';
   if (serverMessage && serverMessage.trim()) return serverMessage.trim();
   if (status === 401) {
@@ -138,7 +191,7 @@ function formatStatusError(status: number, serverMessage?: string, endpoint?: st
     return `Access denied (HTTP 403)${where}. Your API key, account, feature toggle, or CORS origin may be restricted.`;
   }
   if (status === 404) {
-    return `Endpoint or model not found (HTTP 404)${where}. Verify VITE_API_BASE_URL (${target}) points to the running MOHIT backend and the configured model exists.`;
+    return `Endpoint or model not found (HTTP 404)${where}. Verify the Backend API URL (${target}) in Admin Control Panel points to the running MOHIT backend and the configured model exists.`;
   }
   if (status === 429) {
     return `Rate limit or quota exceeded (HTTP 429)${where}. Please wait briefly or check API billing/quota.`;
@@ -171,19 +224,18 @@ async function readErrorPayload(res: Response): Promise<{ error?: string; code?:
   };
 }
 
-async function apiFetch(
-  input: string,
+async function apiFetchInternal(
+  url: string,
   init: RequestInit = {},
   timeoutMs = 32_000
 ): Promise<Response> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw createApiError('You appear to be offline. Please check your internet connection and try again.', {
       code: 'OFFLINE',
-      endpoint: input,
+      endpoint: url,
     });
   }
 
-  const url = resolveApiUrl(input);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -209,6 +261,22 @@ async function apiFetch(
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function apiFetch(
+  input: string,
+  init: RequestInit = {},
+  timeoutMs = 32_000
+): Promise<Response> {
+  return apiFetchInternal(resolveApiUrl(input), init, timeoutMs);
+}
+
+async function adminApiFetch(
+  input: string,
+  init: RequestInit = {},
+  timeoutMs = 32_000
+): Promise<Response> {
+  return apiFetchInternal(resolveAdminApiUrl(input), init, timeoutMs);
 }
 
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
@@ -244,88 +312,24 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
   }
 }
 
-let sameOriginBackendProbe: Promise<boolean> | null = null;
-
-export function resetBackendProbeCache(): void {
-  sameOriginBackendProbe = null;
-}
-
-async function probeSameOriginBackend(): Promise<boolean> {
-  if (isKnownStaticHost()) return false;
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
-  if (!sameOriginBackendProbe) {
-    sameOriginBackendProbe = (async () => {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 4_000);
-        try {
-          const res = await fetch('/api/health', {
-            headers: { Accept: 'application/json' },
-            signal: controller.signal,
-          });
-          const ct = (res.headers.get('content-type') || '').toLowerCase();
-          if (!res.ok || !ct.includes('application/json')) return false;
-          const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
-          return Boolean(data && data.ok === true);
-        } finally {
-          clearTimeout(timer);
-        }
-      } catch {
-        return false;
-      }
-    })();
-  }
-  return sameOriginBackendProbe;
-}
-
-async function resolveTransport(): Promise<'standalone' | 'backend' | 'missing-config'> {
-  if (hasStandaloneGeminiKey()) return 'standalone';
-  if (API_BASE_URL) return 'backend';
-  if (isKnownStaticHost()) return 'missing-config';
-  const hasBackend = await probeSameOriginBackend();
-  return hasBackend ? 'backend' : 'missing-config';
-}
-
-function throwStandaloneKeyRequired(): never {
-  throw createApiError(
-    'No Gemini API Key or backend URL is configured. Open Settings → Gemini API Key to add your key and use MOHIT 100% standalone (or set VITE_API_BASE_URL for a hosted server).',
-    {
-      code: 'STANDALONE_KEY_REQUIRED',
-      endpoint: 'direct:@google/genai',
+export async function testBackendHealthApi(
+  baseUrlOverride?: string
+): Promise<PublicAppConfig & { geminiConfigured: boolean; status: string; ok?: boolean }> {
+  const trimmed = (baseUrlOverride ?? '').trim();
+  if (trimmed) {
+    const parsed = validateBackendApiUrl(trimmed);
+    if (parsed.error) {
+      throw createApiError(parsed.error, { code: 'INVALID_BACKEND_URL', endpoint: trimmed });
     }
-  );
-}
-
-function buildStandaloneHealth(): PublicAppConfig & { geminiConfigured: boolean; status: string } {
-  return {
-    status: 'operational',
-    appVersion: '2.0.0',
-    systemAnnouncement: '',
-    applicationEnabled: true,
-    maintenanceMode: false,
-    newUserRegistration: true,
-    defaultModel: getStandaloneModel(),
-    enabledFeatures: {
-      chat: true,
-      voice: true,
-      code: true,
-      appBuilder: true,
-      search: true,
-      image: true,
-      vision: true,
-      pdf: true,
-      tools: true,
-    },
-    geminiConfigured: hasStandaloneGeminiKey(),
-  };
+    const res = await apiFetch(`${parsed.url}/api/health`, { headers: { Accept: 'application/json' } }, 10_000);
+    return parseJsonOrThrow(res);
+  }
+  const res = await apiFetch('/api/health', { headers: { Accept: 'application/json' } }, 10_000);
+  return parseJsonOrThrow(res);
 }
 
 export async function fetchHealth(): Promise<PublicAppConfig & { geminiConfigured: boolean; status: string }> {
-  const transport = await resolveTransport();
-  if (transport === 'standalone' || transport === 'missing-config') {
-    return buildStandaloneHealth();
-  }
-  const res = await apiFetch('/api/health', {}, 10_000);
+  const res = await apiFetch('/api/health', { headers: { Accept: 'application/json' } }, 10_000);
   return parseJsonOrThrow(res);
 }
 
@@ -433,9 +437,10 @@ async function streamSse(
       const bodyText = await res.text().catch(() => '');
       const snippet = bodyText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180);
       const isHtml = contentType.toLowerCase().includes('text/html') || /^\s*<!doctype html/i.test(bodyText);
-      const baseHint = API_BASE_URL
-        ? `Verify VITE_API_BASE_URL (${API_BASE_URL}) points to your running MOHIT Express server (not a static SPA host).`
-        : 'VITE_API_BASE_URL is unset, so the app called its own origin and hit the SPA HTML fallback. Set VITE_API_BASE_URL in GitHub Variables/Secrets (or .env) before building.';
+      const activeBase = getEffectiveBackendApiUrl();
+      const baseHint = activeBase
+        ? `Verify the Backend API URL (${activeBase}) in Admin Control Panel points to your running MOHIT Express server (not a static SPA host).`
+        : 'No Backend API URL is configured, so the app called its own origin and hit the SPA HTML fallback. Set the Backend API URL in Admin Control Panel -> App Controls (or set VITE_API_BASE_URL before building).';
       throw createApiError(
         `Expected text/event-stream from ${resolvedUrl} but received "${contentType || 'unknown'}". ${isHtml ? baseHint : `Verify the backend returns Content-Type: text/event-stream.`}${snippet && !isHtml ? ` Body: ${snippet}` : ''}`,
         {
@@ -518,13 +523,6 @@ export async function sendChatApi(payload: {
   isVoice?: boolean;
   attachment?: { mimeType: string; base64: string; name?: string };
 }): Promise<{ text: string; sources: SearchSource[]; model: string; searchUnavailableNotice?: boolean }> {
-  const transport = await resolveTransport();
-  if (transport === 'standalone') {
-    return standaloneSendChat(payload);
-  }
-  if (transport === 'missing-config') {
-    throwStandaloneKeyRequired();
-  }
   const res = await apiFetch(
     '/api/chat',
     {
@@ -556,14 +554,6 @@ export async function streamChatApi(
   },
   signal?: AbortSignal
 ): Promise<{ text: string; sources: SearchSource[]; model: string; searchUnavailableNotice: boolean }> {
-  const transport = await resolveTransport();
-  if (transport === 'standalone') {
-    return standaloneStreamChat(payload, callbacks, signal);
-  }
-  if (transport === 'missing-config') {
-    throwStandaloneKeyRequired();
-  }
-
   const endpoint = resolveApiUrl('/api/chat/stream');
   let fullText = '';
   let sources: SearchSource[] = [];
@@ -654,14 +644,6 @@ export async function sendCodeApi(payload: {
   prompt: string;
   existingCode?: string;
 }): Promise<{ text: string; language: string; task: string; model: string }> {
-  const transport = await resolveTransport();
-  if (transport === 'standalone') {
-    const res = await standaloneStreamCode(payload, () => {});
-    return { text: res.text, language: payload.language, task: payload.task, model: res.model };
-  }
-  if (transport === 'missing-config') {
-    throwStandaloneKeyRequired();
-  }
   const res = await apiFetch(
     '/api/code',
     {
@@ -685,14 +667,6 @@ export async function streamCodeApi(
   onDelta: (chunk: string) => void,
   signal?: AbortSignal
 ): Promise<{ text: string; model: string }> {
-  const transport = await resolveTransport();
-  if (transport === 'standalone') {
-    return standaloneStreamCode(payload, onDelta, signal);
-  }
-  if (transport === 'missing-config') {
-    throwStandaloneKeyRequired();
-  }
-
   let fullText = '';
   let model = 'gemini-3.5-flash-lite';
   let streamError: string | null = null;
@@ -735,13 +709,6 @@ export async function sendSearchApi(payload: {
   query: string;
   category: string;
 }): Promise<{ text: string; sources: SearchSource[]; model: string; liveSearchAvailable?: boolean }> {
-  const transport = await resolveTransport();
-  if (transport === 'standalone') {
-    return standaloneSendSearch(payload);
-  }
-  if (transport === 'missing-config') {
-    throwStandaloneKeyRequired();
-  }
   const res = await apiFetch(
     '/api/search',
     {
@@ -760,13 +727,6 @@ export async function sendVisionApi(payload: {
   imageBase64: string;
   mimeType: string;
 }): Promise<{ text: string; model: string }> {
-  const transport = await resolveTransport();
-  if (transport === 'standalone') {
-    return standaloneSendVision(payload);
-  }
-  if (transport === 'missing-config') {
-    throwStandaloneKeyRequired();
-  }
   const res = await apiFetch(
     '/api/vision',
     {
@@ -823,13 +783,6 @@ export async function sendDocumentApi(payload: {
   action: 'summarize' | 'keypoints' | 'qa' | 'quiz' | 'actions';
   question?: string;
 }): Promise<{ text: string; model: string }> {
-  const transport = await resolveTransport();
-  if (transport === 'standalone') {
-    return standaloneSendDocument(payload);
-  }
-  if (transport === 'missing-config') {
-    throwStandaloneKeyRequired();
-  }
   const res = await apiFetch(
     '/api/document',
     {
@@ -849,13 +802,6 @@ export async function sendToolsApi(payload: {
   targetLanguage?: string;
   tone?: string;
 }): Promise<{ text: string; model: string }> {
-  const transport = await resolveTransport();
-  if (transport === 'standalone') {
-    return standaloneSendTools(payload);
-  }
-  if (transport === 'missing-config') {
-    throwStandaloneKeyRequired();
-  }
   const res = await apiFetch(
     '/api/tools',
     {
@@ -877,13 +823,6 @@ export async function streamTtsApi(
   onAudioChunk: (base64Pcm: string, sampleRate: number) => void,
   signal?: AbortSignal
 ): Promise<{ sampleRate: number; chunks: number }> {
-  const transport = await resolveTransport();
-  if (transport !== 'backend') {
-    throw createApiError('Neural TTS requires a hosted backend; falling back to device voice.', {
-      code: 'TTS_BACKEND_UNAVAILABLE',
-      endpoint: 'browser:speechSynthesis',
-    });
-  }
   let sampleRate = 24000;
   let chunks = 0;
   let streamError: string | null = null;
@@ -925,13 +864,6 @@ export async function sendTtsApi(
   },
   signal?: AbortSignal
 ): Promise<{ audioBase64: string; mimeType: string }> {
-  const transport = await resolveTransport();
-  if (transport !== 'backend') {
-    throw createApiError('Neural TTS requires a hosted backend; falling back to device voice.', {
-      code: 'TTS_BACKEND_UNAVAILABLE',
-      endpoint: 'browser:speechSynthesis',
-    });
-  }
   const res = await apiFetch(
     '/api/tts',
     {
@@ -974,7 +906,7 @@ function adminHeaders(token: string | null): HeadersInit {
 }
 
 export async function adminStatusApi(token: string | null) {
-  const res = await apiFetch('/api/admin/status', { headers: adminHeaders(token) }, 15_000);
+  const res = await adminApiFetch('/api/admin/status', { headers: adminHeaders(token) }, 15_000);
   return parseJsonOrThrow<{
     configured: boolean;
     setupRequired: boolean;
@@ -986,7 +918,7 @@ export async function adminStatusApi(token: string | null) {
 }
 
 export async function adminBootstrapApi(password: string) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     '/api/admin/bootstrap',
     {
       method: 'POST',
@@ -999,7 +931,7 @@ export async function adminBootstrapApi(password: string) {
 }
 
 export async function adminLoginApi(password: string) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     '/api/admin/login',
     {
       method: 'POST',
@@ -1012,7 +944,7 @@ export async function adminLoginApi(password: string) {
 }
 
 export async function adminLogoutApi(token: string) {
-  await apiFetch('/api/admin/logout', { method: 'POST', headers: adminHeaders(token) }, 10_000).catch(
+  await adminApiFetch('/api/admin/logout', { method: 'POST', headers: adminHeaders(token) }, 10_000).catch(
     () => {}
   );
 }
@@ -1022,7 +954,7 @@ export async function adminChangePasswordApi(
   currentPassword: string,
   newPassword: string
 ) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     '/api/admin/change-password',
     {
       method: 'POST',
@@ -1035,13 +967,13 @@ export async function adminChangePasswordApi(
 }
 
 export async function adminDashboardApi(token: string) {
-  const res = await apiFetch('/api/admin/dashboard', { headers: adminHeaders(token) }, 15_000);
+  const res = await adminApiFetch('/api/admin/dashboard', { headers: adminHeaders(token) }, 15_000);
   return parseJsonOrThrow<AdminDashboardData>(res);
 }
 
 export async function adminUsersApi(token: string, search = '') {
   const q = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';
-  const res = await apiFetch(`/api/admin/users${q}`, { headers: adminHeaders(token) }, 15_000);
+  const res = await adminApiFetch(`/api/admin/users${q}`, { headers: adminHeaders(token) }, 15_000);
   return parseJsonOrThrow<{ users: AdminUserRecord[] }>(res);
 }
 
@@ -1050,7 +982,7 @@ export async function adminPatchUserApi(
   uid: string,
   patch: { status?: 'active' | 'suspended'; role?: 'user' | 'admin'; dailyQuota?: number }
 ) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     `/api/admin/users/${encodeURIComponent(uid)}`,
     {
       method: 'PATCH',
@@ -1066,7 +998,7 @@ export async function adminPatchSettingsApi(
   token: string,
   patch: Record<string, unknown>
 ) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     '/api/admin/settings',
     {
       method: 'PATCH',
@@ -1079,7 +1011,7 @@ export async function adminPatchSettingsApi(
 }
 
 export async function adminLogsApi(token: string) {
-  const res = await apiFetch('/api/admin/logs', { headers: adminHeaders(token) }, 15_000);
+  const res = await adminApiFetch('/api/admin/logs', { headers: adminHeaders(token) }, 15_000);
   return parseJsonOrThrow<{
     systemLogs: AdminLogEntry[];
     adminAuditLogs: AdminAuditEntry[];
@@ -1372,8 +1304,9 @@ export async function exportAppZipApi(payload: {
 }
 
 // -------- GitHub Actions APK Build & Release CI/CD API --------
+// Routed via adminApiFetch so the Bearer token always matches the backend that issued it.
 export async function githubGetConfigApi(token: string) {
-  const res = await apiFetch('/api/github/config', { headers: adminHeaders(token) }, 15_000);
+  const res = await adminApiFetch('/api/github/config', { headers: adminHeaders(token) }, 15_000);
   return parseJsonOrThrow<GitHubPublicConfig>(res);
 }
 
@@ -1389,7 +1322,7 @@ export async function githubSaveConfigApi(
     defaultBuildType?: GitHubBuildType;
   }
 ) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     '/api/github/config',
     {
       method: 'POST',
@@ -1402,7 +1335,7 @@ export async function githubSaveConfigApi(
 }
 
 export async function githubDisconnectApi(token: string) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     '/api/github/config',
     {
       method: 'DELETE',
@@ -1414,7 +1347,7 @@ export async function githubDisconnectApi(token: string) {
 }
 
 export async function githubTestConnectionApi(token: string) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     '/api/github/test',
     {
       method: 'POST',
@@ -1433,7 +1366,7 @@ export async function githubPushSourceApi(
     commitMessage?: string;
   }
 ) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     '/api/github/push',
     {
       method: 'POST',
@@ -1454,7 +1387,7 @@ export async function githubTriggerBuildApi(
     publishRelease: boolean;
   }
 ) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     '/api/github/trigger-build',
     {
       method: 'POST',
@@ -1474,12 +1407,12 @@ export async function githubTriggerBuildApi(
 }
 
 export async function githubListRunsApi(token: string) {
-  const res = await apiFetch('/api/github/runs', { headers: adminHeaders(token) }, 20_000);
+  const res = await adminApiFetch('/api/github/runs', { headers: adminHeaders(token) }, 20_000);
   return parseJsonOrThrow<{ runs: GitHubWorkflowRun[] }>(res);
 }
 
 export async function githubGetRunLogsApi(token: string, runId: number) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     `/api/github/runs/${encodeURIComponent(String(runId))}/logs`,
     { headers: adminHeaders(token) },
     30_000
@@ -1488,7 +1421,7 @@ export async function githubGetRunLogsApi(token: string, runId: number) {
 }
 
 export async function githubListReleasesApi(token: string) {
-  const res = await apiFetch('/api/github/releases', { headers: adminHeaders(token) }, 20_000);
+  const res = await adminApiFetch('/api/github/releases', { headers: adminHeaders(token) }, 20_000);
   return parseJsonOrThrow<{ releases: GitHubRelease[] }>(res);
 }
 
@@ -1501,7 +1434,7 @@ export async function githubUploadApkApi(
     releaseNotes?: string;
   }
 ) {
-  const res = await apiFetch(
+  const res = await adminApiFetch(
     '/api/github/upload-apk',
     {
       method: 'POST',

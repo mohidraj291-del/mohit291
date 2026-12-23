@@ -47,7 +47,7 @@ import {
   deleteImageRecord,
   makeId,
 } from './lib/storage';
-import { fetchHealth, streamChatApi, sendTtsApi, syncUserMetadata, formatApiError, resolveApiUrl, API_BASE_URL, type ApiError } from './lib/api';
+import { fetchHealth, streamChatApi, sendTtsApi, syncUserMetadata, formatApiError, resolveApiUrl, getEffectiveBackendApiUrl, type ApiError } from './lib/api';
 import { ChatView } from './components/ChatView';
 import { VoiceView } from './components/VoiceView';
 import { CodeView } from './components/CodeView';
@@ -495,7 +495,7 @@ export default function App() {
           code: apiErr.code,
           model: apiErr.model,
           endpoint: apiErr.endpoint || resolveApiUrl('/api/chat/stream'),
-          apiBaseUrl: apiErr.apiBaseUrl || API_BASE_URL || window.location.origin,
+          apiBaseUrl: apiErr.apiBaseUrl || getEffectiveBackendApiUrl() || window.location.origin,
           message: err instanceof Error ? err.message : String(err),
           err,
         });

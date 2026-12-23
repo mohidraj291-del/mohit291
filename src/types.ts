@@ -97,6 +97,7 @@ export interface PublicAppConfig {
   maintenanceMode: boolean;
   newUserRegistration: boolean;
   defaultModel: string;
+  backendApiUrl?: string;
   enabledFeatures: {
     chat: boolean;
     voice: boolean;

@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { JarvisOrb, type OrbState } from './JarvisOrb';
 import { MarkdownRenderer } from './MarkdownRenderer';
-import { streamChatApi, streamTtsApi, sendTtsApi, sendTranscribeApi, formatApiError, resolveApiUrl, API_BASE_URL, type ApiError } from '../lib/api';
+import { streamChatApi, streamTtsApi, sendTtsApi, sendTranscribeApi, formatApiError, resolveApiUrl, getEffectiveBackendApiUrl, type ApiError } from '../lib/api';
 import { loadVoiceHistory, saveVoiceHistory, makeId } from '../lib/storage';
 import type { UserPreferences, VoiceHistoryEntry } from '../types';
 
@@ -871,7 +871,7 @@ export function VoiceView({ userId, prefs, memories, onUpdateWakeWord }: VoiceVi
           code,
           model: apiErr.model,
           endpoint: apiErr.endpoint || resolveApiUrl('/api/chat/stream'),
-          apiBaseUrl: apiErr.apiBaseUrl || API_BASE_URL || window.location.origin,
+          apiBaseUrl: apiErr.apiBaseUrl || getEffectiveBackendApiUrl() || window.location.origin,
           message: err instanceof Error ? err.message : String(err),
           err,
         });

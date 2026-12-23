@@ -11,9 +11,6 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
-  KeyRound,
-  Eye,
-  EyeOff,
 } from 'lucide-react';
 import {
   signInWithPopup,
@@ -26,16 +23,6 @@ import {
 } from 'firebase/auth';
 import { auth, googleProvider } from '../lib/firebase';
 import { usePWAInstall } from '../lib/usePWAInstall';
-import {
-  STANDALONE_MODELS,
-  getStoredGeminiKey,
-  setStoredGeminiKey,
-  getGeminiKeySource,
-  getStandaloneModel,
-  setStandaloneModel,
-  type StandaloneModel,
-} from '../lib/standaloneGemini';
-import { resetBackendProbeCache } from '../lib/api';
 import type { AssistantLanguage, AssistantTone, UserPreferences, AppView } from '../types';
 
 interface SettingsViewProps {
@@ -64,32 +51,7 @@ export function SettingsView({
   const [savedToast, setSavedToast] = useState(false);
   const [showApkGuide, setShowApkGuide] = useState(false);
 
-  const [geminiKeyDraft, setGeminiKeyDraft] = useState(() => getStoredGeminiKey());
-  const [showGeminiKey, setShowGeminiKey] = useState(false);
-  const [keySource, setKeySource] = useState<'localStorage' | 'env' | 'none'>(() => getGeminiKeySource());
-  const [standaloneModel, setStandaloneModelState] = useState<StandaloneModel>(() => getStandaloneModel());
-  const [keyToast, setKeyToast] = useState<string | null>(null);
-
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
-
-  const handleSaveGeminiKey = () => {
-    setStoredGeminiKey(geminiKeyDraft);
-    setStandaloneModel(standaloneModel);
-    resetBackendProbeCache();
-    const src = getGeminiKeySource();
-    setKeySource(src);
-    setKeyToast(geminiKeyDraft.trim() ? 'Saved locally. Direct Gemini mode active.' : 'Cleared local key.');
-    setTimeout(() => setKeyToast(null), 2400);
-  };
-
-  const handleClearGeminiKey = () => {
-    setGeminiKeyDraft('');
-    setStoredGeminiKey('');
-    resetBackendProbeCache();
-    setKeySource(getGeminiKeySource());
-    setKeyToast('Removed Gemini API key from this device.');
-    setTimeout(() => setKeyToast(null), 2400);
-  };
 
   const handleGoogleSignIn = async () => {
     setAuthLoading(true);
@@ -147,7 +109,8 @@ export function SettingsView({
   };
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6 overflow-y-auto px-4 py-6 md:px-6">
+    <div className="h-full overflow-y-auto overscroll-contain">
+      <div className="mx-auto max-w-4xl space-y-6 px-4 py-6 pb-24 md:px-6 lg:pb-12">
       <div>
         <h2 className="font-display text-2xl font-semibold text-slate-900 dark:text-white">
           Profile & Settings
@@ -303,111 +266,6 @@ export function SettingsView({
             )}
           </div>
         )}
-      </section>
-
-      {/* Standalone Gemini API Key (for GitHub Pages & Android WebView APK) */}
-      <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900/60">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <KeyRound className="h-4 w-4 text-sky-500" />
-            <div>
-              <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Gemini API Key (Standalone Mode)
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Run MOHIT directly on GitHub Pages or Android WebView APK without any backend server.
-              </p>
-            </div>
-          </div>
-          <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-            {keySource === 'localStorage'
-              ? 'Active: Saved on this device'
-              : keySource === 'env'
-              ? 'Active: Build env (VITE_GEMINI_API_KEY)'
-              : 'Not set'}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div className="sm:col-span-2">
-            <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
-              Gemini API Key
-            </label>
-            <div className="relative">
-              <input
-                type={showGeminiKey ? 'text' : 'password'}
-                value={geminiKeyDraft}
-                onChange={(e) => setGeminiKeyDraft(e.target.value)}
-                placeholder="Paste your Gemini API key (stored in localStorage)"
-                autoComplete="off"
-                spellCheck={false}
-                className="w-full rounded-xl border border-slate-300 bg-transparent px-3.5 py-2.5 pr-10 text-sm focus:border-sky-500 focus:outline-none dark:border-slate-700"
-              />
-              <button
-                type="button"
-                onClick={() => setShowGeminiKey((v) => !v)}
-                aria-label={showGeminiKey ? 'Hide API key' : 'Show API key'}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-              >
-                {showGeminiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
-              Standalone Model
-            </label>
-            <select
-              value={standaloneModel}
-              onChange={(e) => {
-                const next = e.target.value as StandaloneModel;
-                setStandaloneModelState(next);
-                setStandaloneModel(next);
-              }}
-              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            >
-              {STANDALONE_MODELS.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-300">
-          Security notice: Your key is stored only in this browser&apos;s localStorage and sent directly to Google&apos;s Gemini API.
-          Never commit an API key to a public GitHub repo or expose it in a public site&apos;s build unless restricted by HTTP referrer in Google Cloud Console.
-          Get a key from Google AI Studio (aistudio.google.com/apikey).
-        </p>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleSaveGeminiKey}
-              className="flex items-center gap-1.5 rounded-xl bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 dark:bg-sky-500 dark:text-slate-950"
-            >
-              <Check className="h-3.5 w-3.5" />
-              <span>Save API Key</span>
-            </button>
-            {(keySource === 'localStorage' || geminiKeyDraft.trim()) && (
-              <button
-                type="button"
-                onClick={handleClearGeminiKey}
-                className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                Clear Key
-              </button>
-            )}
-          </div>
-          {keyToast && (
-            <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-              {keyToast}
-            </span>
-          )}
-        </div>
       </section>
 
       {/* AI Personality & Theme */}
@@ -658,6 +516,7 @@ ADMIN_PASSCODE=<your-admin-password>   # Optional override; otherwise claim in A
           </button>
         </div>
       </section>
+      </div>
     </div>
   );
 }
