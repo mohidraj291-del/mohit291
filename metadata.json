@@ -1,0 +1,6 @@
+{
+  "name": "MOHIT AI SYSTEM",
+  "description": "Advanced personal AI assistant inspired by JARVIS with multilingual chat (Bengali, English, Hindi, Banglish), voice assistant, coding studio, web search, image generation and vision, PDF reader, long-term memory, and a secure Admin Panel.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

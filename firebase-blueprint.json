@@ -1,0 +1,143 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile and AI assistant preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "photoURL": { "type": "string", "maxLength": 512 },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "preferredLanguage": { "type": "string", "enum": ["auto", "en", "bn", "hi", "banglish"] },
+        "assistantTone": { "type": "string", "enum": ["jarvis", "friendly", "professional", "concise", "teacher"] },
+        "customInstructions": { "type": "string", "maxLength": 2000 },
+        "wakeWord": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "role", "status", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A user-owned chat conversation thread.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 140 },
+        "mode": { "type": "string", "enum": ["chat", "code", "search", "voice", "study", "document"] },
+        "messageCount": { "type": "integer" },
+        "lastMessagePreview": { "type": "string", "maxLength": 240 },
+        "pinned": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "mode", "messageCount", "pinned", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "A single message within a conversation subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "maxLength": 32000 },
+        "codeLanguage": { "type": "string", "maxLength": 40 },
+        "attachmentName": { "type": "string", "maxLength": 160 },
+        "attachmentType": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "role", "content", "createdAt"]
+    },
+    "Memory": {
+      "title": "Memory",
+      "description": "User-approved long-term memory entry used as personal context.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["preference", "fact", "goal", "project", "language"] },
+        "content": { "type": "string", "maxLength": 1000 },
+        "enabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "category", "content", "enabled", "createdAt", "updatedAt"]
+    },
+    "ImageHistory": {
+      "title": "ImageHistory",
+      "description": "Metadata for image generation, editing, and vision analysis records.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "prompt": { "type": "string", "maxLength": 1000 },
+        "style": { "type": "string", "maxLength": 60 },
+        "aspectRatio": { "type": "string", "maxLength": 20 },
+        "mode": { "type": "string", "enum": ["generate", "edit", "vision"] },
+        "summary": { "type": "string", "maxLength": 4000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "prompt", "mode", "createdAt"]
+    },
+    "TaskItem": {
+      "title": "TaskItem",
+      "description": "User personal task planner record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+        "dueDate": { "type": "string", "maxLength": 40 },
+        "completed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "priority", "completed", "createdAt", "updatedAt"]
+    },
+    "PublicAppConfig": {
+      "title": "PublicAppConfig",
+      "description": "Non-sensitive global application settings manageable by admins.",
+      "type": "object",
+      "properties": {
+        "systemAnnouncement": { "type": "string", "maxLength": 500 },
+        "maintenanceMode": { "type": "boolean" },
+        "appVersion": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["systemAnnouncement", "maintenanceMode", "appVersion", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profiles and assistant settings."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User-owned conversation threads."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages belonging to a user-owned conversation."
+    },
+    "/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/Memory" },
+      "description": "User-controlled long-term memory entries."
+    },
+    "/generated_images/{imageId}": {
+      "schema": { "$ref": "#/entities/ImageHistory" },
+      "description": "Metadata records for generated/edited images and vision analyses."
+    },
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/TaskItem" },
+      "description": "Personal task planner entries."
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/PublicAppConfig" },
+      "description": "Public non-sensitive app configuration managed by admins."
+    }
+  }
+}

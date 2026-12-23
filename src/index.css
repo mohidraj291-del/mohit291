@@ -1,0 +1,160 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Outfit", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  /* Optical compensation for dark mode legibility */
+  .dark body {
+    letter-spacing: 0.008em;
+  }
+
+  /* Accessible focus ring */
+  :focus-visible {
+    outline: 2px solid rgb(14 165 233 / 0.8);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgb(148 163 184 / 0.35);
+  border-radius: 9999px;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgb(71 85 105 / 0.45);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(148 163 184 / 0.6);
+}
+
+/* Smooth markdown typography */
+.mohit-prose {
+  font-size: 0.9375rem;
+  line-height: 1.65;
+}
+
+.mohit-prose p + p {
+  margin-top: 0.75rem;
+}
+
+.mohit-prose ul, .mohit-prose ol {
+  margin-top: 0.5rem;
+  margin-bottom: 0.5rem;
+  padding-left: 1.25rem;
+}
+
+.mohit-prose ul {
+  list-style-type: disc;
+}
+
+.mohit-prose ol {
+  list-style-type: decimal;
+}
+
+.mohit-prose li + li {
+  margin-top: 0.25rem;
+}
+
+.mohit-prose h1, .mohit-prose h2, .mohit-prose h3 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  margin-top: 1rem;
+  margin-bottom: 0.4rem;
+}
+
+.mohit-prose h1 { font-size: 1.25rem; }
+.mohit-prose h2 { font-size: 1.125rem; }
+.mohit-prose h3 { font-size: 1rem; }
+
+.mohit-prose blockquote {
+  padding-left: 0.9rem;
+  margin: 0.75rem 0;
+  opacity: 0.85;
+  font-style: italic;
+}
+
+.mohit-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  font-size: 0.85rem;
+}
+
+.mohit-prose th, .mohit-prose td {
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid rgb(148 163 184 / 0.25);
+  text-align: left;
+}
+
+.mohit-prose th {
+  font-weight: 600;
+}
+
+.mohit-prose a {
+  color: rgb(14 165 233);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dark .mohit-prose a {
+  color: rgb(56 189 248);
+}
+
+/* Smooth fade-in motion */
+@keyframes mohitFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-mohit-in {
+  animation: mohitFadeIn 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-mohit-in {
+    animation: none;
+  }
+}

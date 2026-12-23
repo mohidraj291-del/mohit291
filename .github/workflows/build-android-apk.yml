@@ -1,0 +1,431 @@
+name: Build Android APK & Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'APK build variant'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+      version_name:
+        description: 'Release version (e.g. 1.0.0)'
+        required: false
+        default: '1.0.0'
+        type: string
+      app_url:
+        description: 'Live backend HTTPS URL (overrides VITE_API_BASE_URL variable/secret)'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Upload APK to GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches: [ main, master ]
+    paths-ignore:
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Compile Android APK & Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build configuration
+        id: cfg
+        shell: bash
+        run: |
+          BUILD_TYPE="${{ inputs.build_type || 'debug' }}"
+          RAW_VER="${{ inputs.version_name || '1.0.0' }}"
+          CLEAN_VER="${RAW_VER#v}"
+          if ! [[ "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
+            CLEAN_VER="1.0.0"
+          fi
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG="v${CLEAN_VER}-${BUILD_TYPE}-b${GITHUB_RUN_NUMBER}"
+          PUBLISH="${{ inputs.publish_release }}"
+          if [ -z "$PUBLISH" ]; then PUBLISH="true"; fi
+
+          echo "build_type=$BUILD_TYPE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$CLEAN_VER" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "publish_release=$PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "Resolved: type=$BUILD_TYPE version=$CLEAN_VER tag=$TAG publish=$PUBLISH"
+
+      - name: Detect Android project mode
+        id: mode
+        shell: bash
+        run: |
+          if [ -f "android/app/build.gradle" ] || [ -f "android/app/build.gradle.kts" ]; then
+            echo "kind=existing-android-dir" >> "$GITHUB_OUTPUT"
+            echo "gradle_dir=android" >> "$GITHUB_OUTPUT"
+          elif [ -f "app/build.gradle" ] || [ -f "app/build.gradle.kts" ]; then
+            echo "kind=root-android-app" >> "$GITHUB_OUTPUT"
+            echo "gradle_dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f "package.json" ] && [ -f "vite.config.ts" ]; then
+            echo "kind=capacitor-web" >> "$GITHUB_OUTPUT"
+            echo "gradle_dir=android" >> "$GITHUB_OUTPUT"
+          else
+            echo "kind=unsupported" >> "$GITHUB_OUTPUT"
+            echo "::error::Could not detect a valid Android Gradle or Vite web project."
+            exit 1
+          fi
+          cat "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js 22
+        if: steps.mode.outputs.kind == 'capacitor-web'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build web assets & generate Capacitor Android project
+        id: webbuild
+        if: steps.mode.outputs.kind == 'capacitor-web'
+        shell: bash
+        env:
+          APP_URL_INPUT: ${{ inputs.app_url }}
+          API_BASE_VAR: ${{ vars.VITE_API_BASE_URL }}
+          API_BASE_SECRET: ${{ secrets.VITE_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+          echo "Node: $(node -v) | npm: $(npm -v)"
+          if [ ! -f "package-lock.json" ]; then
+            echo "::error::package-lock.json is missing. Push the updated repository files from MOHIT AI SYSTEM before running the build."
+            exit 1
+          fi
+          npm ci --no-audit --no-fund
+
+          # Priority: workflow_dispatch input -> GitHub Variable -> GitHub Secret
+          SOURCE_KIND="none"
+          RAW_API_BASE=""
+          if [ -n "$(echo "${APP_URL_INPUT:-}" | xargs)" ]; then
+            RAW_API_BASE="$(echo "${APP_URL_INPUT}" | xargs)"
+            SOURCE_KIND="input"
+          elif [ -n "$(echo "${API_BASE_VAR:-}" | xargs)" ]; then
+            RAW_API_BASE="$(echo "${API_BASE_VAR}" | xargs)"
+            SOURCE_KIND="variable"
+          elif [ -n "$(echo "${API_BASE_SECRET:-}" | xargs)" ]; then
+            RAW_API_BASE="$(echo "${API_BASE_SECRET}" | xargs)"
+            SOURCE_KIND="secret"
+          fi
+          API_BASE_TRIMMED="${RAW_API_BASE%/}"
+
+          if [ -n "$API_BASE_TRIMMED" ] && [[ "$API_BASE_TRIMMED" == https://* ]]; then
+            echo "VITE_API_BASE_URL configured from GitHub ${SOURCE_KIND}."
+            echo "api_base_status=configured (${SOURCE_KIND})" >> "$GITHUB_OUTPUT"
+            VITE_API_BASE_URL="$API_BASE_TRIMMED" npm run build
+            if ! grep -rqF "$API_BASE_TRIMMED" dist/assets/; then
+              echo "::warning::Build completed, but VITE_API_BASE_URL was not detected in dist/assets/."
+            else
+              echo "Verified VITE_API_BASE_URL was embedded into dist/assets/."
+            fi
+          elif [ -n "$API_BASE_TRIMMED" ]; then
+            echo "::error::VITE_API_BASE_URL must start with https:// (Android WebView blocks plain HTTP cleartext traffic)."
+            exit 1
+          else
+            echo "::warning::VITE_API_BASE_URL is not set. Add a GitHub Repository Variable or Secret named VITE_API_BASE_URL (or pass app_url) so the APK calls your live backend instead of localhost/api/*."
+            echo "api_base_status=not configured" >> "$GITHUB_OUTPUT"
+            npm run build
+          fi
+
+          npm install --no-audit --no-fund --no-save \
+            @capacitor/core@6.2.4 \
+            @capacitor/cli@6.2.4 \
+            @capacitor/android@6.2.4
+
+          node -e '
+            const fs = require("fs");
+            const cfg = {
+              appId: "com.mohit.aisystem",
+              appName: "MOHIT AI SYSTEM",
+              webDir: "dist",
+              android: {
+                allowMixedContent: false,
+                backgroundColor: "#090D16"
+              },
+              server: {
+                androidScheme: "https"
+              }
+            };
+            fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
+          '
+
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+
+      - name: Auto-configure Gradle & fix common SDK/dependency issues
+        shell: bash
+        env:
+          GRADLE_DIR: ${{ steps.mode.outputs.gradle_dir }}
+          VER_NAME: ${{ steps.cfg.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          cd "$GRADLE_DIR"
+
+          # Ensure gradle.properties has AndroidX, Jetifier, and safe JVM memory
+          touch gradle.properties
+          grep -q '^android.useAndroidX=' gradle.properties || echo 'android.useAndroidX=true' >> gradle.properties
+          grep -q '^android.enableJetifier=' gradle.properties || echo 'android.enableJetifier=true' >> gradle.properties
+          grep -q '^org.gradle.jvmargs=' gradle.properties || echo 'org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8' >> gradle.properties
+
+          # Ensure SDK location is configured
+          if [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+            echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
+          elif [ -n "${ANDROID_HOME:-}" ]; then
+            echo "sdk.dir=${ANDROID_HOME}" > local.properties
+          fi
+
+          # Ensure compileSdk / targetSdk are compatible and update versionName when applicable
+          APP_GRADLE="app/build.gradle"
+          if [ -f "$APP_GRADLE" ]; then
+            sed -i -E "s/versionName\s+\"[^\"]*\"/versionName \"${VER_NAME}\"/g" "$APP_GRADLE" || true
+            sed -i -E "s/versionCode\s+[0-9]+/versionCode ${{ github.run_number }}/g" "$APP_GRADLE" || true
+          fi
+
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+          fi
+
+          # Ensure Internet, Microphone, Audio Settings & Network permissions + HTTPS-only policy for Android WebView builds
+          MANIFEST="app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            for PERM in \
+              "android.permission.INTERNET" \
+              "android.permission.RECORD_AUDIO" \
+              "android.permission.MODIFY_AUDIO_SETTINGS" \
+              "android.permission.ACCESS_NETWORK_STATE"; do
+              if ! grep -q "$PERM" "$MANIFEST"; then
+                PERM_NAME="$PERM" perl -0777 -i -pe 's#(<manifest\b[^>]*>)#$1\n    <uses-permission android:name="$ENV{PERM_NAME}" />#' "$MANIFEST"
+              fi
+            done
+            if ! grep -q 'android:usesCleartextTraffic=' "$MANIFEST"; then
+              perl -0777 -i -pe 's#<application(?=\s|>)#<application android:usesCleartextTraffic="false"#' "$MANIFEST"
+            fi
+            python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1]); print("AndroidManifest.xml validated OK")' "$MANIFEST"
+          fi
+
+          # Enable runtime RECORD_AUDIO prompt & WebView onPermissionRequest (audio capture only) for Jarvis Voice AI
+          MAIN_JAVA=$(find app/src/main/java -name "MainActivity.java" | head -n 1 || true)
+          if [ -n "$MAIN_JAVA" ] && grep -q "extends BridgeActivity" "$MAIN_JAVA" && ! grep -q "onPermissionRequest" "$MAIN_JAVA"; then
+            PKG_LINE=$(grep '^package ' "$MAIN_JAVA" | head -n 1)
+            printf '%s\n' \
+              "${PKG_LINE}" \
+              '' \
+              'import android.Manifest;' \
+              'import android.content.pm.PackageManager;' \
+              'import android.os.Bundle;' \
+              'import android.webkit.PermissionRequest;' \
+              'import androidx.core.app.ActivityCompat;' \
+              'import androidx.core.content.ContextCompat;' \
+              'import com.getcapacitor.BridgeActivity;' \
+              'import com.getcapacitor.BridgeWebChromeClient;' \
+              'import java.util.ArrayList;' \
+              'import java.util.List;' \
+              '' \
+              'public class MainActivity extends BridgeActivity {' \
+              '    private static final int REQ_RECORD_AUDIO = 1001;' \
+              '' \
+              '    @Override' \
+              '    protected void onCreate(Bundle savedInstanceState) {' \
+              '        super.onCreate(savedInstanceState);' \
+              '        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {' \
+              '            ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);' \
+              '        }' \
+              '        if (this.bridge != null && this.bridge.getWebView() != null) {' \
+              '            this.bridge.getWebView().getSettings().setMediaPlaybackRequiresUserGesture(false);' \
+              '            this.bridge.getWebView().setWebChromeClient(new BridgeWebChromeClient(this.bridge) {' \
+              '                @Override' \
+              '                public void onPermissionRequest(final PermissionRequest request) {' \
+              '                    runOnUiThread(() -> {' \
+              '                        List<String> granted = new ArrayList<>();' \
+              '                        for (String res : request.getResources()) {' \
+              '                            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {' \
+              '                                if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {' \
+              '                                    granted.add(res);' \
+              '                                } else {' \
+              '                                    ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);' \
+              '                                }' \
+              '                            }' \
+              '                        }' \
+              '                        if (!granted.isEmpty()) {' \
+              '                            request.grant(granted.toArray(new String[0]));' \
+              '                        } else {' \
+              '                            request.deny();' \
+              '                        }' \
+              '                    });' \
+              '                }' \
+              '            });' \
+              '        }' \
+              '    }' \
+              '}' \
+              > "$MAIN_JAVA"
+          fi
+
+      - name: Prepare Release Keystore (if secrets provided)
+        id: signing
+        if: steps.cfg.outputs.build_type == 'release'
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          GRADLE_DIR: ${{ steps.mode.outputs.gradle_dir }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$GRADLE_DIR/app/release.keystore"
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing keystore loaded from GitHub Secrets."
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+            echo "No release keystore secrets set — will produce a debug-signed APK for easy sideloading."
+          fi
+
+      - name: Compile Android APK
+        id: compile
+        shell: bash
+        env:
+          GRADLE_DIR: ${{ steps.mode.outputs.gradle_dir }}
+          BUILD_TYPE: ${{ steps.cfg.outputs.build_type }}
+          HAS_KEYSTORE: ${{ steps.signing.outputs.has_keystore }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd "$GRADLE_DIR"
+
+          run_gradle() {
+            local task="$1"
+            shift
+            if [ -f "./gradlew" ]; then
+              ./gradlew --no-daemon --stacktrace "$task" "$@"
+            else
+              gradle --no-daemon --stacktrace "$task" "$@"
+            fi
+          }
+
+          if [ "$BUILD_TYPE" = "release" ] && [ "$HAS_KEYSTORE" = "true" ]; then
+            TASK="assembleRelease"
+            ARGS=(
+              "-Pandroid.injected.signing.store.file=$(pwd)/app/release.keystore"
+              "-Pandroid.injected.signing.store.password=${KEYSTORE_PASSWORD}"
+              "-Pandroid.injected.signing.key.alias=${KEY_ALIAS}"
+              "-Pandroid.injected.signing.key.password=${KEY_PASSWORD}"
+            )
+            APK_CANDIDATE="app/build/outputs/apk/release/app-release.apk"
+          else
+            TASK="assembleDebug"
+            ARGS=()
+            APK_CANDIDATE="app/build/outputs/apk/debug/app-debug.apk"
+          fi
+
+          # First attempt; on transient Gradle/repo errors retry once with --refresh-dependencies
+          if ! run_gradle "$TASK" "${ARGS[@]}"; then
+            echo "::warning::Initial Gradle build failed. Retrying with --refresh-dependencies..."
+            run_gradle "$TASK" --refresh-dependencies "${ARGS[@]}"
+          fi
+
+          if [ ! -f "$APK_CANDIDATE" ]; then
+            FOUND=$(find app/build/outputs/apk -type f -name '*.apk' | head -n 1 || true)
+            if [ -z "$FOUND" ]; then
+              echo "::error::Build completed without producing an APK file."
+              exit 1
+            fi
+            APK_CANDIDATE="$FOUND"
+          fi
+
+          OUT_NAME="MOHIT-AI-SYSTEM-${{ steps.cfg.outputs.version_name }}-${BUILD_TYPE}.apk"
+          cp "$APK_CANDIDATE" "${GITHUB_WORKSPACE}/${OUT_NAME}"
+          APK_PATH="${GITHUB_WORKSPACE}/${OUT_NAME}"
+
+          # Verify APK is a real non-empty ZIP/APK archive (magic bytes 504b0304)
+          SIZE=$(stat -c%s "$APK_PATH")
+          MAGIC=$(od -An -tx1 -N4 "$APK_PATH" | tr -d ' \n')
+          SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+
+          if [ "$SIZE" -lt 102400 ]; then
+            echo "::error::Generated APK is unexpectedly small (${SIZE} bytes)."
+            exit 1
+          fi
+          if [ "$MAGIC" != "504b0304" ]; then
+            echo "::error::Generated APK failed archive header check (got $MAGIC)."
+            exit 1
+          fi
+
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "Verified APK: $OUT_NAME ($SIZE bytes, sha256=$SHA256)"
+
+      - name: Upload APK as GitHub Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.compile.outputs.apk_name }}
+          path: ${{ steps.compile.outputs.apk_path }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish APK to GitHub Releases
+        if: steps.cfg.outputs.publish_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.cfg.outputs.tag }}
+          name: MOHIT AI SYSTEM v${{ steps.cfg.outputs.version_name }} (${{ steps.cfg.outputs.build_type }})
+          body: |
+            Automated Android APK build for **MOHIT AI SYSTEM** generated by GitHub Actions.
+
+            - **Version:** `v${{ steps.cfg.outputs.version_name }}`
+            - **Build Variant:** `${{ steps.cfg.outputs.build_type }}`
+            - **Mode:** `${{ steps.mode.outputs.kind }}`
+            - **Backend API URL (`VITE_API_BASE_URL`):** `${{ steps.webbuild.outputs.api_base_status || 'n/a' }}`
+            - **Commit:** `${{ steps.cfg.outputs.short_sha }}`
+            - **APK File:** `${{ steps.compile.outputs.apk_name }}`
+            - **File Size:** `${{ steps.compile.outputs.apk_size }}` bytes
+            - **SHA-256:** `${{ steps.compile.outputs.apk_sha256 }}`
+
+            ### Installation
+            Download the attached `.apk` file on your Android device and allow **Install unknown apps** if prompted.
+          draft: false
+          prerelease: ${{ steps.cfg.outputs.build_type == 'debug' }}
+          files: ${{ steps.compile.outputs.apk_path }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
