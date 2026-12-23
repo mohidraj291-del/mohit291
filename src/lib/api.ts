@@ -112,13 +112,11 @@ export function resolveApiUrl(path: string): string {
   return baseUrl ? `${baseUrl}${normalizedPath}` : normalizedPath;
 }
 
-// Admin authentication and management bypass any custom external Backend API URL saved in localStorage,
-// so a misconfigured or CORS-blocked external URL can never lock the admin out of the control panel.
+// Route admin authentication, management, and token-authenticated GitHub endpoints through the
+// configured Backend API URL (Admin saved URL -> VITE_API_BASE_URL -> same-origin) so APK/WebView
+// and static builds never hit https://localhost instead of the live backend server.
 export function resolveAdminApiUrl(path: string): string {
-  if (/^https?:\/\//i.test(path)) return path;
-  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-  const envBase = getEnvBackendApiUrl();
-  return envBase ? `${envBase}${normalizedPath}` : normalizedPath;
+  return resolveApiUrl(path);
 }
 
 export function createApiError(

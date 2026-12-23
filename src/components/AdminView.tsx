@@ -36,6 +36,7 @@ import {
   setStoredBackendApiUrl,
   getBackendApiUrlSource,
   getEnvBackendApiUrl,
+  getEffectiveBackendApiUrl,
   getAppOrigin,
   testBackendHealthApi,
   formatApiError,
@@ -135,7 +136,8 @@ export function AdminView({
         setExpiresAt(s.expiresAt);
       }
     } catch (err) {
-      setAuthError(formatApiError(err, 'Could not reach the built-in admin authentication service.'));
+      setAuthError(formatApiError(err, 'Could not reach the configured Backend API URL for admin login.'));
+      setShowLoginBackendConfig(true);
     } finally {
       setCheckingStatus(false);
     }
@@ -273,12 +275,14 @@ export function AdminView({
         });
       }
     } else {
+      setAuthError(null);
       setBackendUrlMsg({
         ok: true,
         text: saved.url
-          ? `Backend API URL saved on this device: ${saved.url}. Sign in above to sync and manage it.`
-          : 'Cleared custom Backend API URL. Using build default / same origin.',
+          ? `Backend API URL saved: ${saved.url}. Re-checking admin endpoint...`
+          : 'Cleared custom Backend API URL. Re-checking default endpoint...',
       });
+      await checkStatus(null);
     }
   };
 
@@ -478,7 +482,11 @@ export function AdminView({
                 {authBusy ? 'Verifying...' : 'Sign In'}
               </button>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Admin authentication connects directly to the app&apos;s built-in backend (bypassing any custom external Backend API URL) and is protected by password hashing, 5-attempt lockout, and expiring session tokens.
+                Authenticates against{' '}
+                <code className="rounded bg-black/5 px-1 font-mono dark:bg-white/10">
+                  {getEffectiveBackendApiUrl() || getAppOrigin() || 'same-origin'}
+                </code>{' '}
+                with password hashing, 5-attempt lockout, and expiring session tokens.
               </p>
             </form>
           )}
